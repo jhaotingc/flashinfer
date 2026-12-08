@@ -25,6 +25,8 @@ Routing:
     - SM >= 100 (Blackwell+): cuTile implementation (all_gather_matmul_cutile)
     - SM <  100             : Triton implementation  (all_gather_matmul_triton)
     - ``backend="cake"``    : exact source-built SM100/SM103 implementation
+    - ``prepare_all_gather_matmul`` on SM90: prepared, CUDA-graph capturable
+      Triton implementation (sm90_all_gather_matmul)
 
 Example (run with torchrun or mp.spawn across all GPU ranks)::
 
@@ -101,23 +103,40 @@ def prepare_all_gather_matmul(
     max_rows: Optional[int] = None,
     verbose: bool = False,
 ) -> Callable[[torch.Tensor], torch.Tensor]:
-    """Prepare a capacity-bound Cake all-gather matmul launcher.
+    """Prepare a capacity-bound all-gather matmul launcher.
 
     The returned callable binds ``w`` and ``group`` and accepts any contiguous
     input with the dtype, device and ``K`` of ``inp`` and at most ``max_rows``
     rows (default: ``inp.shape[0]``); the symmetric scratch is sized for that
     capacity in this one collective, so later calls with fewer rows perform no
-    collective. ``w`` is the logical ``[8192, N]`` weight, contiguous or the
-    transposed view of a contiguous ``[N, 8192]`` parameter, with ``N`` a
-    positive multiple of 256. Both ``backend="auto"`` and ``backend="cake"``
-    select the Cake route (SM100 or SM103, bfloat16 or float16, two-, four- or
-    eight-rank NCCL groups, torch's default CUDA or NVSHMEM symmetric-memory
-    backend). The launcher is CUDA-graph capturable once prepared. Unsupported
-    inputs raise during preparation instead of falling back to another
-    implementation.
+    collective. The launcher is CUDA-graph capturable once prepared.
+    Unsupported inputs raise during preparation instead of falling back to
+    another implementation.
+
+    ``backend="cake"`` selects the Cake route: SM100 or SM103, bfloat16 or
+    float16, two-, four- or eight-rank NCCL groups, torch's default CUDA or
+    NVSHMEM symmetric-memory backend, and ``w`` the logical ``[8192, N]``
+    weight, contiguous or the transposed view of a contiguous ``[N, 8192]``
+    parameter, with ``N`` a positive multiple of 256. ``backend="auto"`` takes
+    the Cake route too, except for an ``inp`` on a Hopper (SM90) device, which
+    takes the SM90 route: a persistent Triton GEMM fed by copy-engine pushes,
+    for bfloat16 or float16 and ``K`` and ``N`` multiples of 64 (see
+    ``sm90_all_gather_matmul``).
     """
     if backend not in {"auto", "cake"}:
         raise ValueError("backend must be exactly 'auto' or 'cake'")
+
+    if (
+        backend == "auto"
+        and isinstance(inp, torch.Tensor)
+        and inp.is_cuda
+        and torch.cuda.get_device_capability(inp.device)[0] == 9
+    ):
+        from .sm90_all_gather_matmul import prepare_all_gather_matmul_sm90
+
+        return prepare_all_gather_matmul_sm90(
+            inp, w, group, max_rows=max_rows, verbose=verbose
+        )
 
     from .cake_all_gather_matmul import _prepare_all_gather_matmul_cake
 
