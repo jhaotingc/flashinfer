@@ -58,7 +58,7 @@ def _correctness(rank, world_size, port, dtype):
     device, group = _setup(rank, world_size, port)
     torch.manual_seed(1234 + rank)
     k = 8192
-    max_rows = 1024
+    max_rows = 2048
     for n, k_major in ((1280, True), (1024, True), (4096, True), (1536, False)):
         w = _weight(k, n, k_major, device, dtype)
         launcher = prepare_all_gather_matmul(
@@ -67,13 +67,14 @@ def _correctness(rank, world_size, port, dtype):
             group,
             max_rows=max_rows,
         )
-        # Eager: shard sizes below, at and above a tile, and not tile multiples.
-        for m in (1, 4, 37, 128, 200, 640, max_rows):
+        # Eager: shard sizes below, at and above a tile, not tile multiples, and
+        # pushed in one or several chunks (the last one partial).
+        for m in (1, 4, 37, 64, 65, 128, 200, 640, 1024, 1500, max_rows):
             for _ in range(3):
                 inp = torch.randn(m, k, device=device, dtype=dtype)
                 _check(launcher(inp), _reference(inp, w, group))
         # Captured: replays see new inputs, and interleave with eager launches.
-        for m in (8, 256, 777):
+        for m in (8, 256, 777, 1100):
             static_inp = torch.randn(m, k, device=device, dtype=dtype)
             launcher(static_inp)  # warm up the Triton compile outside capture
             torch.cuda.synchronize()

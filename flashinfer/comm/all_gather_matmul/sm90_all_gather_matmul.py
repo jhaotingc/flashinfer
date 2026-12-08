@@ -25,13 +25,14 @@ One launch is:
 1. a copy of the local shard into this rank's own scratch slot, then a
    symmetric-memory barrier, both on the caller's stream: past the barrier,
    every peer has finished reading its scratch from the previous launch;
-2. one copy-engine push per peer, each on its own side stream: the local shard
-   is copied into the peer's symmetric scratch slot of this rank, then a stream
-   memory operation sets this rank's readiness flag on the peer;
+2. copy-engine pushes to every peer, each peer on its own side stream: the
+   local shard is copied into the peer's symmetric scratch slot of this rank in
+   up to ``_MAX_CHUNKS`` row chunks, and after each chunk a stream memory
+   operation sets that chunk's readiness flag on the peer;
 3. a persistent Triton GEMM on the caller's stream over the scratch. It
-   computes the local rows while the pushes are in flight, then the rows of
-   each peer once that peer's flag is set (an acquire spin on the flag, which a
-   copy engine sets, so no SM is needed to make progress);
+   computes the local rows while the pushes are in flight, then the peers'
+   rows chunk by chunk as their flags are set (an acquire spin on the flag,
+   which a copy engine sets, so no SM is needed to make progress);
 4. joining the side streams and clearing the flags.
 
 Every shard is read from the scratch, so the GEMM has one pipelined K loop.
@@ -75,7 +76,7 @@ def _tile_coords(tile, tiles_m, tiles_n, GROUP_M: tl.constexpr):
     return pid_m, pid_n
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "CHUNK_TILES_M", "NUM_CHUNKS"])
 def _sm90_all_gather_matmul_kernel(
     a_desc,
     b_desc,
@@ -84,8 +85,12 @@ def _sm90_all_gather_matmul_kernel(
     M,
     N,
     K,
+    CHUNK_TILES_M,
+    NUM_CHUNKS,
     RANK: tl.constexpr,
     WORLD_SIZE: tl.constexpr,
+    PEERS: tl.constexpr,
+    MAX_CHUNKS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
@@ -94,38 +99,53 @@ def _sm90_all_gather_matmul_kernel(
     B_K_MAJOR: tl.constexpr,
     NUM_STAGES: tl.constexpr,
 ):
-    """Persistent over the tiles of all shards, local shard first, then peer
-    ``RANK - 1``, ``RANK - 2``, ... A program waits for a peer's flag before
-    its first tile of that peer's shard."""
+    """Persistent over the tiles of all shards: the local shard first, then
+    the peers' shards chunk by chunk (chunk 0 of peers ``RANK - 1``,
+    ``RANK - 2``, ..., then chunk 1, ...), in the order the pushes land. A
+    program waits for a chunk's flag before its first tile of that chunk."""
     pid = tl.program_id(axis=0)
     tiles_m = tl.cdiv(M, BLOCK_M)
     tiles_n = tl.cdiv(N, BLOCK_N)
-    tiles_per_shard = tiles_m * tiles_n
+    local_tiles = tiles_m * tiles_n
+    chunk_tiles = CHUNK_TILES_M * tiles_n
+    total_tiles = local_tiles + NUM_CHUNKS * (WORLD_SIZE - 1) * chunk_tiles
     k_tiles = tl.cdiv(K, BLOCK_K)
     dtype = out_desc.dtype
-    ready_mask = 1  # bit `shift`: that shard's rows are in the scratch
-    for tile_id in range(pid, tiles_per_shard * WORLD_SIZE, NUM_PROGRAMS):
-        shift = tile_id // tiles_per_shard
-        pid_m, pid_n = _tile_coords(
-            tile_id % tiles_per_shard, tiles_m, tiles_n, GROUP_M
-        )
+    waited = pid * 0 - 1  # last (chunk, peer) slot whose flag this program saw
+    for tile_id in range(pid, total_tiles, NUM_PROGRAMS):
+        if tile_id < local_tiles:
+            peer = tile_id * 0 + RANK
+            pid_m, pid_n = _tile_coords(tile_id, tiles_m, tiles_n, GROUP_M)
+        else:
+            t = tile_id - local_tiles
+            slot = t // chunk_tiles
+            chunk = slot // PEERS
+            peer = (RANK - 1 - slot % PEERS + WORLD_SIZE) % WORLD_SIZE
+            pid_m, pid_n = _tile_coords(
+                t % chunk_tiles, CHUNK_TILES_M, tiles_n, GROUP_M
+            )
+            pid_m += chunk * CHUNK_TILES_M
+            if slot != waited:
+                # A copy engine sets the flag once the chunk landed.
+                flag = flags_ptr + peer * MAX_CHUNKS + chunk
+                while tl.atomic_add(flag, 0, sem="acquire", scope="sys") == 0:
+                    pass
+                waited = slot
         off_m = pid_m * BLOCK_M
         off_n = pid_n * BLOCK_N
-        peer = (RANK - shift + WORLD_SIZE) % WORLD_SIZE
-        if (ready_mask >> shift) & 1 == 0:
-            # A copy engine sets the flag once the peer's shard landed.
-            while tl.atomic_add(flags_ptr + peer, 0, sem="acquire", scope="sys") == 0:
-                pass
-            ready_mask |= 1 << shift
-        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-        for ki in tl.range(0, k_tiles, num_stages=NUM_STAGES):
-            a = a_desc.load([peer, off_m, ki * BLOCK_K]).reshape(BLOCK_M, BLOCK_K)
-            if B_K_MAJOR:
-                b = b_desc.load([off_n, ki * BLOCK_K]).T
-            else:
-                b = b_desc.load([ki * BLOCK_K, off_n])
-            acc = tl.dot(a, b, acc)
-        out_desc.store([peer, off_m, off_n], acc.to(dtype).reshape(1, BLOCK_M, BLOCK_N))
+        # The last chunk can end before its last tile row.
+        if off_m < M:
+            acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+            for ki in tl.range(0, k_tiles, num_stages=NUM_STAGES):
+                a = a_desc.load([peer, off_m, ki * BLOCK_K]).reshape(BLOCK_M, BLOCK_K)
+                if B_K_MAJOR:
+                    b = b_desc.load([off_n, ki * BLOCK_K]).T
+                else:
+                    b = b_desc.load([ki * BLOCK_K, off_n])
+                acc = tl.dot(a, b, acc)
+            out_desc.store(
+                [peer, off_m, off_n], acc.to(dtype).reshape(1, BLOCK_M, BLOCK_N)
+            )
 
 
 @dataclass(frozen=True)
@@ -138,15 +158,36 @@ class _KernelConfig:
     num_warps: int
 
 
-def _kernel_config(n: int) -> _KernelConfig:
-    """Tile shape by output width. ``FLASHINFER_SM90_AG_MATMUL_CONFIG``
-    (``BM,BN,BK,GROUP_M,STAGES,WARPS``) overrides it, for tuning."""
+def _kernel_config(m: int, n: int) -> _KernelConfig:
+    """Tile shape by shard rows and output width.
+    ``FLASHINFER_SM90_AG_MATMUL_CONFIG`` (``BM,BN,BK,GROUP_M,STAGES,WARPS``)
+    overrides it, for tuning."""
     override = os.environ.get("FLASHINFER_SM90_AG_MATMUL_CONFIG")
     if override:
         return _KernelConfig(*(int(v) for v in override.split(",")))
-    if n % 256 == 0:
-        return _KernelConfig(128, 256, 64, 8, 3, 8)
-    return _KernelConfig(128, 128, 64, 8, 4, 8)
+    block_m, warps = (64, 4) if m <= 64 else (128, 8)
+    # Narrow outputs have few column tiles: 128-wide tiles fill more SMs.
+    if n % 256 == 0 and n > 2048:
+        return _KernelConfig(block_m, 256, 64, 8, 3, warps)
+    return _KernelConfig(block_m, 128, 64, 8, 4, warps)
+
+
+# Peers push their shard in at most this many row chunks, each with its own
+# flag, so the GEMM starts on a peer's rows before its whole shard landed.
+_MAX_CHUNKS = 8
+# Smallest chunk worth its own copy and flag;
+# ``FLASHINFER_SM90_AG_MATMUL_MIN_CHUNK_ROWS`` overrides it, for tuning.
+_MIN_CHUNK_ROWS = 512
+
+
+def _chunking(m: int, block_m: int) -> tuple[int, int]:
+    """(tile rows per chunk, number of chunks) of an ``m``-row shard."""
+    min_rows = int(
+        os.environ.get("FLASHINFER_SM90_AG_MATMUL_MIN_CHUNK_ROWS", _MIN_CHUNK_ROWS)
+    )
+    chunks = max(1, min(_MAX_CHUNKS, m // min_rows))
+    chunk_tiles_m = triton.cdiv(triton.cdiv(m, chunks), block_m)
+    return chunk_tiles_m, triton.cdiv(m, chunk_tiles_m * block_m)
 
 
 @dataclass
@@ -212,7 +253,10 @@ def _workspace(
     scratch = symm_mem.empty((world_size, pitch, k), dtype=dtype, device=device)
     scratch_handle = symm_mem.rendezvous(scratch, group.group_name)
     # uint32: the copy engines set the flags with stream_write_value32_.
-    flags = symm_mem.empty((world_size,), dtype=torch.uint32, device=device)
+    # flags[p * _MAX_CHUNKS + c]: chunk c of peer p's shard landed.
+    flags = symm_mem.empty(
+        (world_size * _MAX_CHUNKS,), dtype=torch.uint32, device=device
+    )
     flags.zero_()
     flags_handle = symm_mem.rendezvous(flags, group.group_name)
     peer_slots: list = []
@@ -224,7 +268,9 @@ def _workspace(
             continue
         peer_scratch = scratch_handle.get_buffer(peer, (world_size, pitch, k), dtype)
         peer_slots.append(peer_scratch[rank])
-        peer_flags.append(flags_handle.get_buffer(peer, (world_size,), torch.uint32))
+        peer_flags.append(
+            flags_handle.get_buffer(peer, (world_size * _MAX_CHUNKS,), torch.uint32)
+        )
     torch.cuda.synchronize(device)
     # Every rank's flags are zero before any rank pushes.
     dist.barrier(group)
@@ -282,7 +328,9 @@ def _launch(
     world_size, rank = ws.world_size, ws.rank
     if torch.cuda.is_current_stream_capturing():
         ws.pinned = True
-    cfg = _kernel_config(n)
+    cfg = _kernel_config(m, n)
+    chunk_tiles_m, num_chunks = _chunking(m, cfg.block_m)
+    chunk_rows = chunk_tiles_m * cfg.block_m
     main = torch.cuda.current_stream()
     # The own slot is read only by this rank's GEMMs, which run in stream order.
     ws.scratch[rank, :m].copy_(inp)
@@ -293,8 +341,12 @@ def _launch(
         stream = ws.streams[i]
         stream.wait_stream(main)
         with torch.cuda.stream(stream):
-            ws.peer_slots[peer][:m].copy_(inp)
-            torch.ops.symm_mem.stream_write_value32_(ws.peer_flags[peer], rank, 1)
+            for chunk in range(num_chunks):
+                rows = slice(chunk * chunk_rows, min(m, (chunk + 1) * chunk_rows))
+                ws.peer_slots[peer][rows].copy_(inp[rows])
+                torch.ops.symm_mem.stream_write_value32_(
+                    ws.peer_flags[peer], rank * _MAX_CHUNKS + chunk, 1
+                )
     a = TensorDescriptor(
         ws.scratch,
         [world_size, m, k],
@@ -308,7 +360,10 @@ def _launch(
     c = TensorDescriptor(
         out, [world_size, m, n], [m * n, n, 1], [1, cfg.block_m, cfg.block_n]
     )
-    tiles = world_size * triton.cdiv(m, cfg.block_m) * triton.cdiv(n, cfg.block_n)
+    tiles_n = triton.cdiv(n, cfg.block_n)
+    tiles = (
+        triton.cdiv(m, cfg.block_m) + (world_size - 1) * num_chunks * chunk_tiles_m
+    ) * tiles_n
     grid = min(num_sms, tiles)
     _sm90_all_gather_matmul_kernel[(grid,)](
         a,
@@ -318,8 +373,12 @@ def _launch(
         m,
         n,
         k,
+        chunk_tiles_m,
+        num_chunks,
         RANK=rank,
         WORLD_SIZE=world_size,
+        PEERS=max(world_size - 1, 1),
+        MAX_CHUNKS=_MAX_CHUNKS,
         BLOCK_M=cfg.block_m,
         BLOCK_N=cfg.block_n,
         BLOCK_K=cfg.block_k,
