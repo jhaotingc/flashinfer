@@ -156,6 +156,11 @@ class MegaKernelBackend(ABC):
         self._ep_comm_group: Any = None
         self._ep_rank: int = 0
         self._ep_world_size: int = 0
+        # A rank-local session (``MoEEpLocalExperts``) keeps its one-rank
+        # bootstrap even where torch.distributed is initialized, and stages
+        # only the routes to its global experts ``[begin, end)``.
+        self._rank_local: bool = False
+        self._local_expert_range: tuple[int, int] | None = None
         self._profile_knobs: dict[tuple[int, int | None], dict] = {}
         self._autotune_winner: dict[str, Any] | None = None
 
@@ -289,6 +294,8 @@ class MegaKernelBackend(ABC):
             bootstrap_ep_rank_world,
         )
 
+        if self._rank_local:
+            return
         if bootstrap.process_group is not None or dist.is_initialized():
             self._ep_comm_group = bootstrap_comm_group(bootstrap)
             self._ep_rank, self._ep_world_size = bootstrap_ep_rank_world(bootstrap)
@@ -603,6 +610,8 @@ class MegaKernelBackend(ABC):
         self,
         workspace: Any,
         transformed_weights: Any,
+        *,
+        zero_masked_routes: bool = True,
     ) -> "tuple[torch.Tensor, torch.Tensor, torch.Tensor]":
         """Return borrowed GEMM2 rows, remaining weights, and route-to-row indices."""
         raise NotImplementedError("this MegaMoE backend cannot defer top-k reduction")
